@@ -1,4 +1,4 @@
-# Intelligent Financial Fraud Detection Platform
+# SafeLedger( Intelligent Financial Fraud Detection Platform)
 
 A distributed web application for managing and monitoring financial transactions, with a machine-learning model that scores every transaction for fraud risk and a human review workflow for ambiguous cases.
 
