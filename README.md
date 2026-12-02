@@ -1,9 +1,9 @@
-# SafeLedger( Intelligent Financial Fraud Detection Platform)
+# SafeLedger (Intelligent Financial Fraud Detection Platform)
 
 A distributed web application for managing and monitoring financial transactions, with a machine-learning model that scores every transaction for fraud risk and a human review workflow for ambiguous cases.
 
-> **Project status: work in progress** (last updated 2026-11-01).
-> The data model, API contract, architecture and the **machine-learning part are complete and tested**. The Spring Boot backend, the Angular frontend and the Docker setup are still being built. See [Progress](#progress) for the exact state.
+> **Project status: work in progress** (last updated 2026-12-02).
+> The data model, API contract, architecture and the **machine-learning part, including its scoring service, are complete and tested**. The Spring Boot backend is under construction: the domain model and the **scoring client** (Spring Boot → FastAPI, with timeouts and failure handling) are done and tested. **Authentication is the next step, so the backend is not secured yet.** The Angular frontend and the Docker setup are still to be built. See [Progress](#progress) for the exact state.
 
 This is a **portfolio / learning project**. It uses fictional accounts and a synthetic dataset. It is not a production banking system (see [Limitations](#limitations)).
 
@@ -35,9 +35,9 @@ Status legend: ✅ done · 🚧 in progress · ⏳ planned. Percentages are roug
 |---|---|---|---|
 | M0 | Scoping, C4 architecture, database schema, API contract | ✅ Done | `██████████` 100 % |
 | M1 | ML: data exploration, training, evaluation, model selection, robustness checks, model export | ✅ Done | `██████████` 100 % |
-| M2 | ML scoring service (FastAPI) with automated tests | 🚧 In progress | `█████░░░░░` 50 % |
-| M3 | Backend core (Spring Boot): JWT auth, transactions, scoring client with timeout, decision engine | ⏳ Planned | `░░░░░░░░░░` 0 % |
-| M4 | Review workflow, notifications, repeated-block convocations, email verification | ⏳ Planned | `░░░░░░░░░░` 0 % |
+| M2 | ML scoring service (FastAPI) with automated tests | ✅ Done | `██████████` 100 % |
+| M3 | Backend core (Spring Boot): domain model, scoring client, JWT auth, transactions, decision engine | 🚧 In progress | `███░░░░░░░` 30 % |
+| M4 | Review workflow, notifications, repeated-block convocations, statistics, email verification | ⏳ Planned | `░░░░░░░░░░` 0 % |
 | M5 | Frontend (Angular): login, transactions, analyst queue | ⏳ Planned | `░░░░░░░░░░` 0 % |
 | M6 | Docker Compose, end-to-end tests, demo video | ⏳ Planned | `░░░░░░░░░░` 0 % |
 
@@ -48,12 +48,16 @@ Status legend: ✅ done · 🚧 in progress · ⏳ planned. Percentages are roug
 | Fraud-scoring model (Random Forest) trained, evaluated and exported | ✅ |
 | Model robustness check against training/serving skew | ✅ |
 | Unit tests for feature engineering and the model | ✅ |
-| Scoring REST API (`/predict`, `/health`) | 🚧 |
-| JWT authentication and role-based access (client / analyst / admin) | ⏳ |
+| Scoring REST API (`/predict`, `/health`) protected by an API key | ✅ |
+| JPA domain model: 6 entities, UUID identifiers, `BigDecimal` money | ✅ |
+| Global JSON error handling | ✅ |
+| Scoring client in Spring Boot (1 s connect / 3 s read timeouts, API key, graceful failure) with tests | ✅ |
+| JWT authentication and role-based access (client / analyst / admin) | ⏳ Next |
 | Transaction creation, scoring and automatic decision | ⏳ |
 | Manual review queue for analysts | ⏳ |
 | In-app notifications (polling) | ⏳ |
 | Convocation rules for repeated blocked transactions | ⏳ |
+| Per-user statistics for analysts and admins | ⏳ |
 | Email verification and convocation emails (Mailpit in development) | ⏳ |
 | One-command startup with Docker Compose | ⏳ |
 
@@ -69,7 +73,8 @@ The system is a **polyglot, service-oriented architecture**: each component uses
           ▼
 [ Business backend (Spring Boot, modular monolith) ] ── JDBC ──> [ PostgreSQL ]
           │                         │
-          │ REST (JSON), timeout 3 s │ SMTP (async)
+          │ REST (JSON)             │ SMTP (async)
+          │ 1 s connect / 3 s read  │
           ▼                         ▼
 [ Scoring service (FastAPI) ]   [ SMTP server (Mailpit in dev) ]
           │
@@ -79,7 +84,7 @@ The system is a **polyglot, service-oriented architecture**: each component uses
 
 - **Angular** only talks to Spring Boot. The scoring service is never exposed to the client.
 - **Spring Boot** is the single entry point: authentication, business rules, persistence, decisions.
-- **FastAPI** is a stateless scoring service. It loads the model once at startup and does not access the database.
+- **FastAPI** is a stateless scoring service. It loads the model once at startup and does not access the database. Spring Boot authenticates to it with an `X-API-Key` header.
 - The model is **trained offline** (`train.py`) and exported as a single scikit-learn `Pipeline`, so training and serving apply identical transformations.
 
 C4 diagrams (context and containers) are in [`docs/`](docs/): `c4-1-context.png` and `c4-2-containers.png` (PlantUML sources included).
@@ -91,11 +96,11 @@ C4 diagrams (context and containers) are in [`docs/`](docs/): `c4-1-context.png`
 | Layer | Technology |
 |---|---|
 | Frontend | Angular |
-| Backend | Java, Spring Boot, Spring Security (JWT), Spring Data JPA |
+| Backend | Java, Spring Boot 4, Spring Data JPA (Hibernate), Lombok, Maven; Spring Security (JWT) planned next |
 | Database | PostgreSQL |
 | Scoring service | Python, FastAPI, Pydantic, Uvicorn |
 | Machine learning | scikit-learn, pandas, NumPy, joblib |
-| Testing | pytest (ML service); JUnit planned for the backend |
+| Testing | pytest (ML service); JUnit 5 and Spring's `MockRestServiceServer` (backend) |
 | Dev tooling | Docker Compose, Mailpit (test SMTP), PlantUML (C4 and ER diagrams) |
 
 ---
@@ -112,9 +117,9 @@ Every transaction receives a **risk score between 0 and 1**. Two configurable th
 
 An analyst's decision produces `APPROVED_BY_ANALYST` or `REJECTED_BY_ANALYST`, and is stored with the analyst's identity, timestamp and comment (audit trail).
 
-**If the scoring service is unavailable** (timeout, error, service down), the transaction is neither approved nor blocked blindly: it goes to `PENDING_REVIEW` with `scoringStatus = UNAVAILABLE`, and is re-scored later by a scheduled job.
+**If the scoring service is unavailable** (timeout, error, service down), the transaction is neither approved nor blocked blindly: it goes to `PENDING_REVIEW` with `scoringStatus = UNAVAILABLE`, and can be re-scored later by a scheduled job. The scoring client already turns every failure into a single `ScoringUnavailableException`, which the decision engine will translate into this status.
 
-**Repeated blocks trigger a convocation.** If a client accumulates too many blocked or rejected transactions inside a sliding window, a convocation to a branch is created and their accounts move to `UNDER_REVIEW` (new transactions then go straight to manual review):
+**Repeated blocks trigger a convocation.** If a client accumulates too many blocked or rejected transactions inside a sliding window, a convocation to a branch is created and their account moves to `UNDER_REVIEW` (new transactions then go straight to manual review):
 
 | Window | Blocked / rejected transactions |
 |---|---|
@@ -188,13 +193,15 @@ The 0.40 / 0.75 thresholds were chosen from this table and verified under produc
 
 ```http
 POST /predict
+X-API-Key: <ML_API_KEY>
 { "type": "TRANSFER", "amount": 9500.0, "oldbalanceOrg": 9500.0, "oldbalanceDest": 0.0 }
 
 200 → { "score": 0.97, "modelVersion": "1.0.0" }
+401 → missing or wrong API key
 422 → invalid input      503 → model not loaded
 ```
 
-`GET /health` returns `{ "status": "ok", "model_loaded": true, "modelVersion": "1.0.0" }`. The service can require an `X-API-Key` header (environment variable `ML_API_KEY`). Interactive documentation is served at `/docs`.
+`GET /health` returns `{ "status": "ok", "model_loaded": true, "modelVersion": "1.0.0" }`. The API key is read from the environment variable `ML_API_KEY` and is never stored in the code or in version control. Interactive documentation is served at `/docs`.
 
 ---
 
@@ -205,29 +212,33 @@ POST /predict
 | **Modular monolith, not microservices** | One developer, bounded scope; microservices would add network and deployment complexity without benefit. The ML service is already a natural separate boundary. |
 | **No API gateway** | Spring Boot is the only service exposed. A gateway would be added if the backend were split. |
 | **Synchronous scoring call, not a callback** | Scoring takes milliseconds, timeouts are trivial to handle, and the scoring service stays stateless and unaware of the backend. A message queue would only make sense for slow or high-volume scoring. |
+| **Service-to-service authentication with an API key** | A shared secret read from an environment variable keeps the scoring service from being called directly. It does not encrypt traffic, so in production both services would sit on a private network or use HTTPS. |
 | **Polling for notifications, no WebSocket** | Simple, works with JWT unchanged; SSE is the noted upgrade path. |
 | **Unavailable scoring → manual review** | Auto-approving lets an attacker exploit outages; auto-blocking penalises every customer during an outage. |
 | **Risk score hidden from clients** | Exposing it would let a fraudster probe for the threshold. Only analysts and admins see it. |
 | **Model and rules in one Pipeline** | Guarantees identical behaviour in training and serving. |
+| **Pessimistic locking, taken after scoring** | Account balances are locked only for the short balance update. The scoring call (up to 3 s) happens before the lock, so a slow scoring service never blocks an account. The balance is re-checked once the lock is held. |
+| **`BigDecimal` with 3 decimals for money** | The Tunisian dinar has 3 decimals (1 TND = 1000 millimes). Binary floating point is not used for money, so comparisons and sums are exact. |
+| **UUID identifiers, one account per client** | UUIDs are not guessable or enumerable. A single account per client keeps the demo model simple. |
 | **Contract-first API design** | OpenAPI definitions in `docs/` before implementation. |
 
 ---
 
 ## Data model
 
-PostgreSQL schema in [`docs/schema.sql`](docs/schema.sql), diagram in [`docs/db-erd.png`](docs/db-erd.png).
+The JPA entities in `backend/` are the current source of truth: Hibernate creates the tables at startup. The initial design is kept in [`docs/schema.sql`](docs/schema.sql) with the diagram [`docs/db-erd.png`](docs/db-erd.png). **These two files still show the first design** (numeric ids, 2-decimal money, a `version` column, several accounts per user) and are being updated.
 
 | Table | Purpose |
 |---|---|
 | `users` | Clients, analysts, admins (BCrypt password hashes, roles, status) |
-| `email_verifications` | Verification tokens (single use, expiring) |
-| `accounts` | Fictional accounts with balances, optimistic locking (`version`) |
-| `transactions` | Amount, type, balance snapshot, risk score, model version, features snapshot, status |
+| `accounts` | One fictional account per client, with its balance (`NUMERIC(15,3)`) and status |
+| `transactions` | Amount, type, balance snapshot, risk score, model version, features snapshot (JSONB), status |
 | `transaction_reviews` | Analyst decisions (one final decision per transaction) |
-| `convocations` | Branch convocations (one active per client, enforced by a partial unique index) |
+| `convocations` | Branch convocations (one active per client, enforced in the service layer) |
 | `notifications` | In-app notifications |
+| `email_verifications` | Verification tokens (single use, expiring): planned with authentication |
 
-Money is stored as `NUMERIC(15,2)`. Each transaction stores the score, the model version and the exact features sent, for audit and future retraining.
+Each transaction stores the score, the model version and the exact features sent, for audit and future retraining. Hibernate cannot create the partial unique index of the initial design, so the "one active convocation per client" rule is checked in the service.
 
 ---
 
@@ -236,7 +247,7 @@ Money is stored as `NUMERIC(15,2)`. Each transaction stores the score, the model
 - Backend (Spring Boot, consumed by Angular): [`docs/api-backend.yaml`](docs/api-backend.yaml), OpenAPI 3
 - Scoring service (FastAPI, internal only): [`docs/api-ml-service.yaml`](docs/api-ml-service.yaml), OpenAPI 3
 
-The backend contract is the design reference; once implemented, the live Swagger UI is generated from the code.
+The backend contract is the design reference; once implemented, the live Swagger UI is generated from the code. The contract files are being aligned with the current design (UUID identifiers, one account per client exposed as `GET /api/accounts/me`, the 4-field prediction request).
 
 ---
 
@@ -245,7 +256,18 @@ The backend contract is the design reference; once implemented, the live Swagger
 ```text
 fraud-detection-platform/
 ├── frontend/                 # Angular (planned)
-├── backend/                  # Spring Boot (planned)
+├── backend/                  # Spring Boot (in progress)
+│   └── src/main/java/org/example/backend/
+│       ├── auth/             # JWT, login, registration (next)
+│       ├── user/             # users and roles
+│       ├── account/          # one account per client
+│       ├── transaction/      # creation, decision engine, history
+│       ├── scoring/          # REST client to the FastAPI service
+│       ├── review/           # analyst decisions
+│       ├── convocation/      # repeated-block rules
+│       ├── notification/     # in-app notifications and emails
+│       ├── statistics/       # per-user statistics
+│       └── common/           # exceptions, configuration
 ├── ml-service/
 │   ├── app/
 │   │   ├── features.py       # shared feature engineering (used by training AND serving)
@@ -263,11 +285,15 @@ fraud-detection-platform/
 └── README.md
 ```
 
+Each backend feature package follows the same layout: `controller`, `dto`, `enums`, `model`, `repository`, `service` (only the parts a feature needs).
+
 ---
 
 ## Getting started
 
-Only the ML component is runnable today. Backend, frontend and Docker Compose will be documented as they are completed.
+The ML component and the backend scoring client are runnable today. The rest of the backend, the frontend and Docker Compose will be documented as they are completed.
+
+### Scoring service
 
 **Prerequisites:** Python 3.11+.
 
@@ -288,32 +314,52 @@ python train.py
 
 This evaluates the models and writes `models/model.joblib` and `models/model_metadata.json`.
 
-**3. Run the scoring service.**
+**3. Run the scoring service.** Choose an API key and set it as an environment variable before starting (the backend must use the same value):
 
 ```bash
+export ML_API_KEY="a-long-random-value"     # Windows PowerShell: $env:ML_API_KEY="..."
 uvicorn app.main:app --reload --port 8000
 ```
 
-Open <http://localhost:8000/docs> for the interactive documentation. To require an API key, set `ML_API_KEY` before starting.
+Generate a random key with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Open <http://localhost:8000/docs> for the interactive documentation.
 
 > Use the same scikit-learn and pandas versions for training and serving. A `.joblib` file must be loaded with the version that created it; versions are pinned in `requirements.txt`.
+
+### Backend (in progress)
+
+**Prerequisites:** Java 17+ and a running PostgreSQL server with an empty database named `fraud_detection`. The Maven wrapper is included.
+
+1. Set the environment variables referenced in `backend/src/main/resources/application.properties`: the database credentials and `ML_API_KEY` (same value as the scoring service).
+2. Start the scoring service as described above.
+3. Run the backend (port 8081). Hibernate creates the tables at startup.
+
+```bash
+cd backend
+./mvnw spring-boot:run            # Windows: mvnw.cmd spring-boot:run
+```
 
 ---
 
 ## Testing
 
 ```bash
+# Scoring service
 cd ml-service
 python -m pytest -v
+
+# Backend
+cd backend
+./mvnw test
 ```
 
 | Test area | What it verifies |
 |---|---|
 | Feature engineering | Emptied-account flag, zero-balance safety, destination rule outside `TRANSFER`, input not mutated |
 | Model | Score in [0, 1], deterministic output, no effect of the destination balance outside `TRANSFER` |
-| API | Health, valid prediction, input validation (422), API-key enforcement |
+| Scoring API | Health, valid prediction, input validation (422), API-key enforcement |
+| Backend scoring client | Successful call, server error and network failure both mapped to `ScoringUnavailableException` (HTTP calls simulated with `MockRestServiceServer`) |
 
-Backend and end-to-end tests are planned (decision thresholds and their boundary cases, convocation windows, scoring timeout).
+Further backend and end-to-end tests are planned (decision thresholds and their boundary cases, convocation windows, authentication and access control, concurrent balance updates).
 
 ---
 
@@ -324,15 +370,18 @@ Backend and end-to-end tests are planned (decision thresholds and their boundary
 - **The review band is almost empty on PaySim.** Scores are very separated: in the test set, 0.40–0.75 contains about 30 legitimate transactions and no fraud. On real, messier data that band would matter far more.
 - **4 frauds are missed** (scores below 0.20) in the test set.
 - **Not a banking product.** All accounts are fictional; there is no real KYC, no real banking integration, and the project makes no regulatory-compliance claim. Real-world use would require identity verification, anti-money-laundering controls and a security audit.
+- **One account per client.** This keeps the demo simple, but nothing prevents a fraudster from registering several users with different email addresses.
+- **Schema generated by Hibernate** (`ddl-auto=update`) instead of versioned migrations. Acceptable for a demo; a real system would use a migration tool such as Flyway.
+- **The API key protects the scoring service but does not encrypt traffic.** Production would need a private network or HTTPS between the two services.
 - **Token storage** in `localStorage` (planned) is exposed to XSS; an HttpOnly cookie would be safer.
 
 ---
 
 ## Roadmap
 
-1. Finish the FastAPI service and its tests (M2).
-2. Spring Boot core: authentication, transactions, scoring client with timeout, decision engine (M3).
-3. Review workflow, notifications, convocations, email verification (M4).
+1. Spring Security: JWT authentication, role-based access, registration with email verification (M3).
+2. Transactions: creation, decision engine, locked balance updates, history (M3).
+3. Review workflow, notifications, convocations, statistics (M4).
 4. Angular frontend (M5).
 5. Docker Compose, end-to-end tests, demo video (M6).
 
@@ -341,5 +390,5 @@ Backend and end-to-end tests are planned (decision thresholds and their boundary
 ---
 
 ## Author
-Youssef ben othmen  · [www.linkedin.com/in/youssef-ben-othmen-463b99331] · [https://github.com/Youssef-dev15]
 
+Youssef ben othmen · [LinkedIn](https://www.linkedin.com/in/youssef-ben-othmen-463b99331) · [GitHub](https://github.com/Youssef-dev15)
