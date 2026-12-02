@@ -8,6 +8,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -56,5 +57,15 @@ public class GlobalExceptionHandler {
         ApiError body = new ApiError(Instant.now(clock), status.value(),
                 status.getReasonPhrase(), message, req.getRequestURI(), fields);
         return ResponseEntity.status(status).body(body);
+    }
+    @ExceptionHandler(ScoringUnavailableException.class)
+    public ResponseEntity<ApiError> handleScoringUnavailable(ScoringUnavailableException ex,
+                                                             HttpServletRequest req) {
+        return build(HttpStatus.SERVICE_UNAVAILABLE, "Scoring service unavailable", req, null);
+    }
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ApiError> handleNoResource(NoResourceFoundException ex,
+                                                     HttpServletRequest req) {
+        return build(HttpStatus.NOT_FOUND, "Resource not found", req, null);
     }
 }
