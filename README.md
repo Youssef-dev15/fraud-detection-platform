@@ -2,8 +2,8 @@
 
 A distributed web application for managing and monitoring financial transactions, with a machine-learning model that scores every transaction for fraud risk and a human review workflow for ambiguous cases.
 
-> **Project status: work in progress** (last updated 2026-12-02).
-> The data model, API contract, architecture and the **machine-learning part, including its scoring service, are complete and tested**. The Spring Boot backend is under construction: the domain model and the **scoring client** (Spring Boot → FastAPI, with timeouts and failure handling) are done and tested. **Authentication is the next step, so the backend is not secured yet.** The Angular frontend and the Docker setup are still to be built. See [Progress](#progress) for the exact state.
+> **Project status: work in progress** (last updated 2026-12-15).
+> The data model, API contract, architecture and the **machine-learning part, including its scoring service, are complete and tested**. The Spring Boot backend is well advanced: the domain model, the scoring client (Spring Boot → FastAPI, with timeouts and failure handling), JWT authentication with roles, and the **full transaction flow** (scoring, automatic decision, locked balance updates) are done and tested. The analyst review workflow, notifications, convocations, statistics and user registration are still to be built, as are the Angular frontend and the Docker setup. See [Progress](#progress) for the exact state.
 
 This is a **portfolio / learning project**. It uses fictional accounts and a synthetic dataset. It is not a production banking system (see [Limitations](#limitations)).
 
@@ -36,7 +36,7 @@ Status legend: ✅ done · 🚧 in progress · ⏳ planned. Percentages are roug
 | M0 | Scoping, C4 architecture, database schema, API contract | ✅ Done | `██████████` 100 % |
 | M1 | ML: data exploration, training, evaluation, model selection, robustness checks, model export | ✅ Done | `██████████` 100 % |
 | M2 | ML scoring service (FastAPI) with automated tests | ✅ Done | `██████████` 100 % |
-| M3 | Backend core (Spring Boot): domain model, scoring client, JWT auth, transactions, decision engine | 🚧 In progress | `███░░░░░░░` 30 % |
+| M3 | Backend core (Spring Boot): domain model, scoring client, JWT authentication, transactions with locking, decision engine | 🚧 In progress | `█████████░` 90 % |
 | M4 | Review workflow, notifications, repeated-block convocations, statistics, email verification | ⏳ Planned | `░░░░░░░░░░` 0 % |
 | M5 | Frontend (Angular): login, transactions, analyst queue | ⏳ Planned | `░░░░░░░░░░` 0 % |
 | M6 | Docker Compose, end-to-end tests, demo video | ⏳ Planned | `░░░░░░░░░░` 0 % |
@@ -51,9 +51,11 @@ Status legend: ✅ done · 🚧 in progress · ⏳ planned. Percentages are roug
 | Scoring REST API (`/predict`, `/health`) protected by an API key | ✅ |
 | JPA domain model: 6 entities, UUID identifiers, `BigDecimal` money | ✅ |
 | Global JSON error handling | ✅ |
+| Users, accounts and admin endpoints (lists, suspend / reactivate users) | ✅ |
 | Scoring client in Spring Boot (1 s connect / 3 s read timeouts, API key, graceful failure) with tests | ✅ |
-| JWT authentication and role-based access (client / analyst / admin) | ⏳ Next |
-| Transaction creation, scoring and automatic decision | ⏳ |
+| JWT authentication (login, 30-minute token) and role-based access (client / analyst / admin) | ✅ |
+| Transaction creation, scoring and automatic decision, with history and detail endpoints | ✅ |
+| Concurrency-safe balance updates (pessimistic locking, ordered locks, lock timeout) | ✅ |
 | Manual review queue for analysts | ⏳ |
 | In-app notifications (polling) | ⏳ |
 | Convocation rules for repeated blocked transactions | ⏳ |
@@ -96,11 +98,11 @@ C4 diagrams (context and containers) are in [`docs/`](docs/): `c4-1-context.png`
 | Layer | Technology |
 |---|---|
 | Frontend | Angular |
-| Backend | Java, Spring Boot 4, Spring Data JPA (Hibernate), Lombok, Maven; Spring Security (JWT) planned next |
+| Backend | Java, Spring Boot 4, Spring Data JPA (Hibernate), Spring Security (JWT, OAuth2 resource server), Lombok, Maven |
 | Database | PostgreSQL |
 | Scoring service | Python, FastAPI, Pydantic, Uvicorn |
 | Machine learning | scikit-learn, pandas, NumPy, joblib |
-| Testing | pytest (ML service); JUnit 5 and Spring's `MockRestServiceServer` (backend) |
+| Testing | pytest (ML service); JUnit 5, Mockito and Spring's `MockRestServiceServer` (backend) |
 | Dev tooling | Docker Compose, Mailpit (test SMTP), PlantUML (C4 and ER diagrams) |
 
 ---
@@ -117,9 +119,9 @@ Every transaction receives a **risk score between 0 and 1**. Two configurable th
 
 An analyst's decision produces `APPROVED_BY_ANALYST` or `REJECTED_BY_ANALYST`, and is stored with the analyst's identity, timestamp and comment (audit trail).
 
-**If the scoring service is unavailable** (timeout, error, service down), the transaction is neither approved nor blocked blindly: it goes to `PENDING_REVIEW` with `scoringStatus = UNAVAILABLE`, and can be re-scored later by a scheduled job. The scoring client already turns every failure into a single `ScoringUnavailableException`, which the decision engine will translate into this status.
+**If the scoring service is unavailable** (timeout, error, service down), the transaction is neither approved nor blocked blindly: it goes to `PENDING_REVIEW` with `scoringStatus = UNAVAILABLE`, and can be re-scored later by a scheduled job. The scoring client turns every failure into a single `ScoringUnavailableException`, which the transaction service translates into this status. The client is not told why its transaction is pending.
 
-**Repeated blocks trigger a convocation.** If a client accumulates too many blocked or rejected transactions inside a sliding window, a convocation to a branch is created and their account moves to `UNDER_REVIEW` (new transactions then go straight to manual review):
+**Repeated blocks trigger a convocation.** If a client accumulates too many blocked or rejected transactions inside a sliding window, a convocation to a branch is created and their account moves to `UNDER_REVIEW` (from then on, no transaction is approved automatically: a low score goes to manual review, a high score is still blocked):
 
 | Window | Blocked / rejected transactions |
 |---|---|
@@ -220,6 +222,11 @@ X-API-Key: <ML_API_KEY>
 | **Pessimistic locking, taken after scoring** | Account balances are locked only for the short balance update. The scoring call (up to 3 s) happens before the lock, so a slow scoring service never blocks an account. The balance is re-checked once the lock is held. |
 | **`BigDecimal` with 3 decimals for money** | The Tunisian dinar has 3 decimals (1 TND = 1000 millimes). Binary floating point is not used for money, so comparisons and sums are exact. |
 | **UUID identifiers, one account per client** | UUIDs are not guessable or enumerable. A single account per client keeps the demo model simple. |
+| **Scoring outside any database transaction** | The scoring call can last up to 3 s; holding a connection and a lock during that time would starve the connection pool. A transaction is opened only for the short lock-and-write step, with `TransactionTemplate` (a `@Transactional` call inside the same class would be silently ignored). |
+| **Stateless JWT (HS256, 30 minutes), no refresh token** | Simple and sufficient for a portfolio project. The token carries only the user id and the role. A suspended user keeps a valid token until it expires. |
+| **Separate response DTOs per audience** | Entities are never returned. Clients get a DTO without risk score or scoring status; a staff DTO with the score is planned with the review workflow. |
+| **`/me` endpoints; foreign resources return 404** | The user id always comes from the token, never from the URL or the body. A transaction that belongs to someone else returns 404, not 403, so identifiers cannot be probed (IDOR prevention). |
+| **Same login error for unknown email and wrong password** | Prevents account enumeration. |
 | **Contract-first API design** | OpenAPI definitions in `docs/` before implementation. |
 
 ---
@@ -249,6 +256,21 @@ Each transaction stores the score, the model version and the exact features sent
 
 The backend contract is the design reference; once implemented, the live Swagger UI is generated from the code. The contract files are being aligned with the current design (UUID identifiers, one account per client exposed as `GET /api/accounts/me`, the 4-field prediction request).
 
+**Endpoints implemented so far**
+
+| Endpoint | Access | Purpose |
+|---|---|---|
+| `POST /api/auth/login` | public | Email and password, returns a JWT |
+| `GET /api/users/me` | authenticated | Own profile |
+| `GET /api/accounts/me` | client | Own account and balance |
+| `POST /api/transactions` | client | Create a transaction (scored and decided) |
+| `GET /api/transactions`, `GET /api/transactions/{id}` | client | Own history (paged) and detail |
+| `GET /api/admin/users` | admin | List users (paged) |
+| `PATCH /api/admin/users/{id}/status` | admin | Suspend or reactivate a user |
+| `GET /api/admin/accounts` | admin | List accounts with their owner (paged) |
+
+All errors share one JSON format (`timestamp`, `status`, `error`, `message`, `path`, `fieldErrors`).
+
 ---
 
 ## Repository structure
@@ -258,7 +280,7 @@ fraud-detection-platform/
 ├── frontend/                 # Angular (planned)
 ├── backend/                  # Spring Boot (in progress)
 │   └── src/main/java/org/example/backend/
-│       ├── auth/             # JWT, login, registration (next)
+│       ├── auth/             # JWT, login (registration planned)
 │       ├── user/             # users and roles
 │       ├── account/          # one account per client
 │       ├── transaction/      # creation, decision engine, history
@@ -329,7 +351,7 @@ Generate a random key with `python -c "import secrets; print(secrets.token_urlsa
 
 **Prerequisites:** Java 17+ and a running PostgreSQL server with an empty database named `fraud_detection`. The Maven wrapper is included.
 
-1. Set the environment variables referenced in `backend/src/main/resources/application.properties`: the database credentials and `ML_API_KEY` (same value as the scoring service).
+1. Set the environment variables referenced in `backend/src/main/resources/application.properties`: the database credentials, `ML_API_KEY` (same value as the scoring service) and `JWT_SECRET` (at least 32 bytes; generate one with `python -c "import secrets; print(secrets.token_urlsafe(48))"`). Never commit these values.
 2. Start the scoring service as described above.
 3. Run the backend (port 8081). Hibernate creates the tables at startup.
 
@@ -337,6 +359,18 @@ Generate a random key with `python -c "import secrets; print(secrets.token_urlsa
 cd backend
 ./mvnw spring-boot:run            # Windows: mvnw.cmd spring-boot:run
 ```
+
+With the `dev` profile active (`spring.profiles.active=dev`), an empty database is filled with demo users. They exist **only in development** and share one demo password, `Demo@1234`:
+
+| Email | Role | Account |
+|---|---|---|
+| `admin@demo.tn` | Admin | none |
+| `analyst@demo.tn` | Analyst | none |
+| `client1@demo.tn` | Client | `TN0000000001`, 5000.000 TND |
+| `client2@demo.tn` | Client | `TN0000000002`, 1200.500 TND |
+| `client3@demo.tn` | Client | `TN0000000003`, 250.000 TND |
+
+Log in with `POST /api/auth/login`, then send the returned token as `Authorization: Bearer <token>`.
 
 ---
 
@@ -347,9 +381,12 @@ cd backend
 cd ml-service
 python -m pytest -v
 
-# Backend
+# Backend (unit tests)
 cd backend
 ./mvnw test
+
+# Backend concurrency test (needs PostgreSQL and a separate, empty database named fraud_detection_test)
+./mvnw test -Dtest=TransactionConcurrencyIT
 ```
 
 | Test area | What it verifies |
@@ -358,8 +395,13 @@ cd backend
 | Model | Score in [0, 1], deterministic output, no effect of the destination balance outside `TRANSFER` |
 | Scoring API | Health, valid prediction, input validation (422), API-key enforcement |
 | Backend scoring client | Successful call, server error and network failure both mapped to `ScoringUnavailableException` (HTTP calls simulated with `MockRestServiceServer`) |
+| Decision engine | Threshold boundaries (0.40, 0.75), inconsistent configuration rejected at startup |
+| Authentication | JWT content, expiry and tampering; login success, same error for unknown email and wrong password, unverified and suspended users refused |
+| Users and accounts | Status-change rules, account lookup, admin account list with owner |
+| Transactions | Approval and balance movement, manual review, blocking, scoring unavailable, insufficient funds, account under review, cash-in, invalid destinations, history and visibility |
+| Concurrency (integration, separate database) | Parallel payments never overdraw an account, crossed transfers do not deadlock, a lock wait times out instead of blocking forever |
 
-Further backend and end-to-end tests are planned (decision thresholds and their boundary cases, convocation windows, authentication and access control, concurrent balance updates).
+Still planned: convocation windows, the review workflow, HTTP-level security tests (401, 403, access to another user's data) and end-to-end tests.
 
 ---
 
@@ -371,6 +413,11 @@ Further backend and end-to-end tests are planned (decision thresholds and their 
 - **4 frauds are missed** (scores below 0.20) in the test set.
 - **Not a banking product.** All accounts are fictional; there is no real KYC, no real banking integration, and the project makes no regulatory-compliance claim. Real-world use would require identity verification, anti-money-laundering controls and a security audit.
 - **One account per client.** This keeps the demo simple, but nothing prevents a fraudster from registering several users with different email addresses.
+- **Tokens cannot be revoked.** A suspended user keeps a valid token until it expires (at most 30 minutes). Checking the status on every request would fix it at the cost of one query.
+- **No brute-force protection on login.** There is no attempt counter or rate limiting.
+- **Pending transactions do not reserve funds.** Two pending transfers can together exceed the balance; the balance is checked again, under a lock, when a transaction is approved.
+- **No idempotency key.** Sending the same creation request twice creates two transactions.
+- **`CASH_IN` is a simulated deposit** that a client can create alone, so demo accounts can be funded. A real system would require a teller or a payment provider.
 - **Schema generated by Hibernate** (`ddl-auto=update`) instead of versioned migrations. Acceptable for a demo; a real system would use a migration tool such as Flyway.
 - **The API key protects the scoring service but does not encrypt traffic.** Production would need a private network or HTTPS between the two services.
 - **Token storage** in `localStorage` (planned) is exposed to XSS; an HttpOnly cookie would be safer.
@@ -379,13 +426,15 @@ Further backend and end-to-end tests are planned (decision thresholds and their 
 
 ## Roadmap
 
-1. Spring Security: JWT authentication, role-based access, registration with email verification (M3).
-2. Transactions: creation, decision engine, locked balance updates, history (M3).
-3. Review workflow, notifications, convocations, statistics (M4).
-4. Angular frontend (M5).
-5. Docker Compose, end-to-end tests, demo video (M6).
+1. Review workflow: analyst queue, approve or reject with locked balance updates (M4).
+2. Convocations and notifications, driven by events published by the transaction service (M4).
+3. Statistics for analysts and admins (M4).
+4. Registration with email verification through Mailpit (M4).
+5. HTTP-level security tests, CORS, API documentation, backend Dockerfile (end of M3 / M4).
+6. Angular frontend (M5).
+7. Docker Compose, end-to-end tests, demo video (M6).
 
-**Possible improvements:** gradient boosting and SHAP explanations, retraining from analyst decisions (feedback loop), drift monitoring, SSE for real-time alerts, a message queue for high-volume scoring, refresh tokens.
+**Possible improvements:** gradient boosting and SHAP explanations, retraining from analyst decisions (feedback loop), drift monitoring, SSE for real-time alerts, a message queue for high-volume scoring, refresh tokens, idempotency keys for transaction creation, login rate limiting, Testcontainers for integration tests.
 
 ---
 
